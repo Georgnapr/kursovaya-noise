@@ -1,0 +1,5 @@
+/build/
+/.vs/
+/.venv/
+*.exe
+__pycache__/
