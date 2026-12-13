@@ -18,7 +18,7 @@ set_target_properties(NoiseLab PROPERTIES
     CXX_EXTENSIONS NO
 )
 target_compile_definitions(NoiseLab PRIVATE UNICODE _UNICODE)
-target_link_libraries(NoiseLab PRIVATE WorldPitch ole32 uuid comctl32)
+target_link_libraries(NoiseLab PRIVATE WorldPitch ole32 uuid comctl32 shell32)
 
 if(MSVC)
     target_compile_options(NoiseLab PRIVATE /W4 /utf-8)

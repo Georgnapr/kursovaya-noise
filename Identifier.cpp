@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1628,6 +1629,8 @@ namespace sid {
             const bool withWeights = fields.size() == 7 &&
                 (fields[0] == "# NoiseLab sweep v2" || fields[0] == "# NoiseLab sweep v3") &&
                 (fields[6] == "group" || fields[6] == "coordinate");
+            if (fields[0].substr(0, 18) == "# NoiseLab dataset")
+                fail("Это TSV от «Перебора базы…». Откройте его кнопкой «Сводка по базе…»");
             if ((!legacy && !withWeights) ||
                 fields[2].substr(0, wavPrefix.size()) != wavPrefix ||
                 fields[3].substr(0, catalogPrefix.size()) != catalogPrefix ||
@@ -1844,6 +1847,524 @@ namespace sid {
     }
 
 
+    struct CatalogEntry {
+        SummarySetting setting;
+        size_t correct = 0;
+        double macro = 0, margin = 0, minimum = 0;
+        auto rank() const { return std::tie(macro, correct, margin, minimum); }
+    };
+
+    struct CatalogEffect {
+        size_t pairs = 0;
+        double macro = 0, micro = 0, margin = 0, minimum = 0;
+    };
+
+    struct CatalogMask {
+        size_t count = 0;
+        double macro = 0, margin = 0;
+        CatalogEntry best{};
+    };
+
+    struct CatalogReport {
+        static constexpr size_t featureCount = 10;
+        static constexpr size_t correlationSize = 2 + featureCount + 4;
+        size_t rows = 0, perfect = 0;
+        double correctSum = 0;
+        std::string weights;
+        std::vector<std::string> speakers, files, singletons;
+        std::vector<size_t> expected, speakerTests, bestHits;
+        std::vector<std::pair<size_t, double>> bestDetails, baselineDetails;
+        std::vector<CatalogEntry> top, controls;
+        std::vector<size_t> histogram;
+        std::array<CatalogEffect, featureCount> effects{};
+        std::array<CatalogMask, FEATURE_MASK_COUNT> masks{};
+        std::array<std::array<std::optional<double>, MAX_MFCC_COUNT>, MAX_MEL_FILTERS> heat{};
+        std::array<double, correlationSize> sums{};
+        std::array<std::array<double, correlationSize>, correlationSize> products{};
+    };
+
+    CatalogReport readCatalogReport(const std::filesystem::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        std::string line;
+        std::vector<std::string_view> fields;
+        const auto fail = [&](const std::string& reason) {
+            return std::runtime_error(pathUtf8(path.filename()) + ": " + reason);
+        };
+        if (!std::getline(in, line)) throw fail("Не удалось прочитать TSV");
+        if (line.compare(0, 3, "\xEF\xBB\xBF") == 0) line.erase(0, 3);
+        splitTsv(line, fields);
+        const bool legacy = fields[0] == "# NoiseLab dataset v1";
+        if (fields.size() != 4 ||
+            (!legacy && fields[0] != "# NoiseLab dataset v2" && fields[0] != "# NoiseLab dataset v3"))
+            throw fail("Выберите исходный TSV, сохранённый кнопкой «Перебор базы…»");
+        if (tsvNumber<size_t>(fields[2]) != SWEEP_COUNT)
+            throw fail("Формат содержит другое число настроек");
+        const size_t catalogSize = tsvNumber<size_t>(fields[3]);
+        CatalogReport report;
+        auto [weights, speakers, files, expected, singletons] =
+            std::tie(report.weights, report.speakers, report.files, report.expected, report.singletons);
+        weights = legacy ? "coordinate" : "";
+        while (std::getline(in, line) && !line.empty() && line.front() == '#') {
+            splitTsv(line, fields);
+            if (fields[0] == "# weighting" && fields.size() == 2 && weights.empty() &&
+                (fields[1] == "coordinate" || fields[1] == "group")) {
+                weights = fields[1];
+            }
+            else if (fields[0] == "# speaker" && fields.size() == 3 &&
+                tsvNumber<size_t>(fields[1]) == speakers.size() + 1) {
+                speakers.emplace_back(fields[2]);
+            }
+            else if (fields[0] == "# file" && fields.size() == 4 &&
+                tsvNumber<size_t>(fields[1]) == expected.size() + 1) {
+                expected.push_back(tsvNumber<size_t>(fields[2]));
+                files.emplace_back(fields[3]);
+            }
+            else if (fields[0] == "# singleton" && fields.size() == 3) {
+                singletons.push_back(std::string(fields[1]) + " — " + std::string(fields[2]));
+            }
+            else throw fail("Некорректные сведения о каталоге");
+        }
+        const size_t tested = expected.size();
+        if (!in || weights.empty() || speakers.size() < 2 || !tested ||
+            tested + singletons.size() != catalogSize ||
+            std::any_of(expected.begin(), expected.end(),
+                [&](size_t id) { return id == 0 || id > speakers.size(); }))
+            throw fail("Неполные сведения о каталоге");
+        splitTsv(line, fields);
+        constexpr std::array<std::string_view, 9> header{
+            "index", "mel", "mfcc", "mask", "correct", "tested",
+            "macro_accuracy", "mean_margin", "min_margin"
+        };
+        const size_t width = header.size() + 2 * tested;
+        if (fields.size() != width || !std::equal(header.begin(), header.end(), fields.begin()))
+            throw fail("Столбцы TSV не совпадают с форматом перебора базы");
+        for (size_t i = 0; i < tested; ++i) {
+            const auto number = std::to_string(i + 1);
+            if (fields[header.size() + 2 * i] != "winner_" + number ||
+                fields[header.size() + 2 * i + 1] != "margin_" + number)
+                throw fail("Неверные столбцы с результатами WAV");
+        }
+
+        std::array<CatalogEntry, FEATURE_MASK_COUNT> block{};
+        auto [rows, perfect, correctSum, top, controls, effects, speakerTests, bestHits] =
+            std::tie(report.rows, report.perfect, report.correctSum, report.top,
+                report.controls, report.effects, report.speakerTests, report.bestHits);
+        static_assert(FEATURE_MASK_COUNT == (1u << CatalogReport::featureCount));
+        speakerTests.resize(speakers.size());
+        bestHits.resize(speakers.size());
+        report.histogram.resize(tested + 1);
+        top.reserve(31);
+        for (size_t id : expected) ++speakerTests[id - 1];
+        const auto readDetails = [&](const CatalogEntry& entry,
+            std::vector<std::pair<size_t, double>>& details) {
+            details.clear();
+            size_t correct = 0;
+            for (size_t i = 0; i < tested; ++i) {
+                const auto winner = tsvNumber<size_t>(fields[header.size() + 2 * i]);
+                const auto margin = tsvNumber<double>(fields[header.size() + 2 * i + 1]);
+                if (!winner || winner > speakers.size() || margin < -2 || margin > 2)
+                    throw fail("Некорректный результат WAV в строке " + std::to_string(rows));
+                details.emplace_back(winner, margin);
+                correct += winner == expected[i];
+            }
+            if (correct != entry.correct)
+                throw fail("Число верных ответов не совпадает с результатами WAV");
+        };
+        for (int mel = MIN_MEL_FILTERS; mel <= MAX_MEL_FILTERS; ++mel) {
+            for (int mfcc = MIN_MFCC_COUNT; mfcc <= mel; ++mfcc) {
+                for (unsigned mask = 0; mask < FEATURE_MASK_COUNT; ++mask) {
+                    if (!std::getline(in, line) || in.eof()) break;
+                    splitTsv(line, fields);
+                    ++rows;
+                    if (fields.size() != width || tsvNumber<size_t>(fields[0]) != rows ||
+                        tsvNumber<int>(fields[1]) != mel || tsvNumber<int>(fields[2]) != mfcc ||
+                        tsvNumber<unsigned>(fields[3]) != mask || tsvNumber<size_t>(fields[5]) != tested)
+                        throw fail("Неверный формат строки варианта " + std::to_string(rows));
+                    const CatalogEntry entry{{mel, mfcc, mask}, tsvNumber<size_t>(fields[4]),
+                        tsvNumber<double>(fields[6]), tsvNumber<double>(fields[7]),
+                        tsvNumber<double>(fields[8])};
+                    if (entry.correct > tested || entry.macro < 0 || entry.macro > 1 ||
+                        entry.minimum < -2 || entry.margin > 2 || entry.minimum > entry.margin)
+                        throw fail("Недопустимые метрики в строке " + std::to_string(rows));
+
+                    perfect += entry.correct == tested;
+                    correctSum += entry.correct;
+                    ++report.histogram[entry.correct];
+                    auto& heat = report.heat[mel - 1][mfcc - 1];
+                    if (!heat || entry.macro > *heat) heat = entry.macro;
+                    auto& maskStats = report.masks[mask];
+                    if (!maskStats.count || entry.rank() > maskStats.best.rank()) maskStats.best = entry;
+                    ++maskStats.count;
+                    maskStats.macro += entry.macro;
+                    maskStats.margin += entry.margin;
+
+                    std::array<double, CatalogReport::correlationSize> values{};
+                    values[0] = mel;
+                    values[1] = mfcc;
+                    values[CatalogReport::correlationSize - 4] = entry.macro;
+                    values[CatalogReport::correlationSize - 3] = static_cast<double>(entry.correct) / tested;
+                    values[CatalogReport::correlationSize - 2] = entry.margin;
+                    values.back() = entry.minimum;
+                    block[mask] = entry;
+                    for (size_t bit = 0; bit < effects.size(); ++bit) {
+                        const unsigned flag = 1u << bit;
+                        if (!(mask & flag)) continue;
+                        values[bit + 2] = 1;
+                        const auto& off = block[mask ^ flag];
+                        auto& effect = effects[bit];
+                        ++effect.pairs;
+                        effect.macro += entry.macro - off.macro;
+                        effect.micro += (static_cast<double>(entry.correct) - off.correct) / tested;
+                        effect.margin += entry.margin - off.margin;
+                        effect.minimum += entry.minimum - off.minimum;
+                    }
+                    for (size_t i = 0; i < values.size(); ++i) {
+                        report.sums[i] += values[i];
+                        for (size_t j = 0; j <= i; ++j) report.products[i][j] += values[i] * values[j];
+                    }
+                    if (mel == DEFAULT_MEL_FILTERS && mfcc == DEFAULT_MFCC_COUNT &&
+                        (mask == 0 || mask == FEATURE_MASK_COUNT - 1)) {
+                        controls.push_back(entry);
+                        if (mask) readDetails(entry, report.baselineDetails);
+                    }
+                    const auto position = std::upper_bound(top.begin(), top.end(), entry,
+                        [](const CatalogEntry& a, const CatalogEntry& b) { return a.rank() > b.rank(); });
+                    if (position == top.begin()) {
+                        readDetails(entry, report.bestDetails);
+                        std::fill(bestHits.begin(), bestHits.end(), 0);
+                        for (size_t i = 0; i < tested; ++i)
+                            if (report.bestDetails[i].first == expected[i]) ++bestHits[expected[i] - 1];
+                    }
+                    if (top.size() < 30 || position != top.end()) {
+                        top.insert(position, entry);
+                        if (top.size() > 30) top.pop_back();
+                    }
+                }
+                if (!in || in.eof()) break;
+            }
+            if (!in || in.eof()) break;
+        }
+        if (in.bad()) throw fail("Ошибка чтения данных");
+        if (!rows) throw fail("В TSV нет ни одной завершённой строки");
+        if (rows == SWEEP_COUNT && std::getline(in, line)) throw fail("В TSV есть лишние строки");
+        return report;
+    }
+
+    std::string summarizeCatalog(const std::filesystem::path& path, const CatalogReport& report) {
+        const auto& [rows, perfect, correctSum, weights, speakers, files, singletons, expected,
+            speakerTests, bestHits, bestDetails, baselineDetails, top, controls, histogram,
+            effects, masks, heat, sums, products] = report;
+        const size_t tested = expected.size();
+        const size_t catalogSize = tested + singletons.size();
+        std::ostringstream out;
+        out.imbue(std::locale::classic());
+        out << "СВОДКА ПО БАЗЕ\r\n" << pathUtf8(path.filename()) << "\r\n"
+            << "Говорящих: " << speakers.size() << " · проверено WAV: " << tested << '/' << catalogSize
+            << " · вариантов: " << rows << '/' << SWEEP_COUNT << "\r\n"
+            << "Веса: " << weightingLabel(weights == "group") << "\r\n";
+        if (rows < SWEEP_COUNT) out << "Перебор неполный. Учтены только записанные варианты.\r\n";
+        if (!singletons.empty()) {
+            out << "Говорящие с единственной записью (только в каталоге):\r\n";
+            for (const auto& item : singletons) out << "  " << item << "\r\n";
+        }
+        out << std::fixed << std::setprecision(2)
+            << "Настроек без ошибок: " << perfect << " · в среднем верных WAV: "
+            << correctSum / rows << " из " << tested << "\r\n"
+            << "\r\nЛучшие настройки (сначала точность по людям)\r\n";
+        const auto print = [&](const CatalogEntry& entry) {
+            out << entry.setting.mel << " Mel / " << entry.setting.mfcc << " MFCC"
+                << " | маска " << entry.setting.mask << " · " << maskLabel(entry.setting.mask)
+                << " | верно " << entry.correct << '/' << tested
+                << " | по людям " << std::setprecision(2) << 100.0 * entry.macro << '%'
+                << " | отрыв " << std::showpos << std::setprecision(3) << entry.margin
+                << ", минимум " << entry.minimum << std::noshowpos << "\r\n";
+        };
+        for (size_t i = 0; i < std::min<size_t>(10, top.size()); ++i) print(top[i]);
+        if (!controls.empty()) {
+            out << "\r\nБазовые настройки\r\n";
+            for (const auto& entry : controls) print(entry);
+        }
+        out << "\r\nРезультат по говорящим для первой настройки\r\n";
+        for (size_t i = 0; i < speakers.size(); ++i)
+            if (speakerTests[i]) out << "  " << speakers[i] << ": " << bestHits[i] << '/' << speakerTests[i] << "\r\n";
+        out << "\r\nВлияние галочек при остальных равных\r\n";
+        for (size_t bit = 0; bit < effects.size(); ++bit) {
+            const auto& effect = effects[bit];
+            if (!effect.pairs) continue;
+            out << maskLabel(1u << bit) << " | точность по людям "
+                << std::showpos << std::setprecision(2) << 100.0 * effect.macro / effect.pairs
+                << " п.п. | отрыв " << std::setprecision(3) << effect.margin / effect.pairs
+                << std::noshowpos << " | пар " << effect.pairs << "\r\n";
+        }
+        return out.str();
+    }
+
+    std::string escapeHtml(std::string_view input) {
+        std::string result;
+        result.reserve(input.size());
+        for (const char c : input) {
+            switch (c) {
+            case '&': result += "&amp;"; break;
+            case '<': result += "&lt;"; break;
+            case '>': result += "&gt;"; break;
+            case '"': result += "&quot;"; break;
+            case '\'': result += "&#39;"; break;
+            default: result += c; break;
+            }
+        }
+        return result;
+    }
+
+    std::optional<double> catalogCorrelation(const CatalogReport& report, size_t i, size_t j) {
+        const auto covariance = [&](size_t a, size_t b) {
+            return report.products[std::max(a, b)][std::min(a, b)] -
+                report.sums[a] * report.sums[b] / report.rows;
+        };
+        const double scale = std::sqrt(std::max(0.0, covariance(i, i)) * std::max(0.0, covariance(j, j)));
+        if (scale <= 1e-10) return std::nullopt;
+        return std::clamp(covariance(i, j) / scale, -1.0, 1.0);
+    }
+
+    std::filesystem::path saveCatalogHtml(const std::filesystem::path& source, const CatalogReport& report) {
+        const size_t tested = report.expected.size();
+        const auto& best = report.top.front();
+        const auto number = [](double value, int precision = 3, bool sign = false) {
+            std::ostringstream text;
+            text.imbue(std::locale::classic());
+            if (sign) text << std::showpos;
+            text << std::fixed << std::setprecision(precision) << value;
+            return text.str();
+        };
+        const auto percent = [&](double value) { return number(100 * value, 2) + "%"; };
+        auto base = source.stem();
+        base += std::filesystem::u8path(" — анализ");
+        auto folder = source.parent_path() / base;
+        for (size_t suffix = 2; !std::filesystem::create_directory(folder); ++suffix) {
+            auto next = base;
+            next += " (" + std::to_string(suffix) + ")";
+            folder = source.parent_path() / next;
+        }
+        const auto page = folder / "index.html";
+        std::ofstream out(page, std::ios::binary);
+        out.exceptions(std::ios::badbit | std::ios::failbit);
+        out.imbue(std::locale::classic());
+        out << R"html(<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Сводка по базе Noise Lab</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6f9;color:#182a3a;font:16px/1.5 system-ui,sans-serif}
+main{max-width:1120px;padding:24px 18px 55px;margin:auto}section,header,details{background:white;border:1px solid #dbe5ed;border-radius:12px;padding:21px 24px;margin:0 0 16px}
+h1,h2{margin:0 0 12px;line-height:1.2}h1{font-size:30px}h2{font-size:21px}p{margin:8px 0}
+.secondary{color:#4b6172}.stats{display:flex;flex-wrap:wrap;gap:12px;margin:18px 0}.stats div{min-width:145px;background:#edf5fa;padding:9px 14px;border-radius:8px}.stats b{display:block;font-size:19px}
+.note{background:#fff3dc;border-left:4px solid #a3541e;padding:9px 12px}.scroll{overflow:auto}
+table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:7px 10px;text-align:left;border-bottom:1px solid #dbe5ed}th{background:#edf4f8}tr:nth-child(even) td{background:#f8fafc}td:last-child{white-space:nowrap}td:first-child{overflow-wrap:anywhere}
+svg{display:block;width:100%;max-width:950px;height:auto;color:#182a3a}svg text{font-family:system-ui,sans-serif;font-size:13px;fill:currentColor}summary{cursor:pointer;font-size:17px;font-weight:650}summary+div{margin-top:12px}.heat{max-width:510px}.corr th,.corr td{text-align:center}.corr td[data-tint]{background:var(--tone)}
+button{font:inherit;background:#edf5fa;border:1px solid #adc6d7;color:#163b56;border-radius:6px;padding:4px 11px;cursor:pointer;margin:8px 0}
+@media(max-width:600px){section,header,details{padding:15px 12px}main{padding:12px}}
+</style></head><body><main><header><h1>Сводка по базе Noise Lab</h1>)html";
+        out << "<p class=secondary>Исходный TSV: " << escapeHtml(pathUtf8(source.filename())) << "</p>"
+            << "<div class=stats><div><b>" << report.speakers.size() << "</b>Говорящих</div><div><b>"
+            << tested << '/' << tested + report.singletons.size() << "</b>Проверено WAV</div><div><b>"
+            << report.rows << '/' << SWEEP_COUNT << "</b>Настроек</div><div><b>" << report.perfect
+            << "</b>Без ошибок</div></div><p><strong>" << best.setting.mel << " Mel / "
+            << best.setting.mfcc << " MFCC, маска " << best.setting.mask << "</strong> — "
+            << escapeHtml(maskLabel(best.setting.mask)) << "</p><p>" << best.correct << '/' << tested
+            << " верно, точность по людям " << percent(best.macro) << ", веса: "
+            << weightingLabel(report.weights == "group") << ".</p>";
+        if (report.rows < SWEEP_COUNT)
+            out << "<p class=note>Перебор неполный. Графики и рейтинг построены по записанным вариантам.</p>";
+        out << "</header>";
+
+        const auto startTable = [&](std::initializer_list<std::string_view> headings, const char* css = "") {
+            out << "<div class=scroll><table class=\"" << css << "\"><thead><tr>";
+            for (auto heading : headings) out << "<th>" << escapeHtml(heading) << "</th>";
+            out << "</tr></thead><tbody>";
+        };
+        const auto closeTable = [&] { out << "</tbody></table></div>"; };
+        const auto row = [&](std::initializer_list<std::string> values) {
+            out << "<tr>";
+            for (const auto& value : values) out << "<td>" << escapeHtml(value) << "</td>";
+            out << "</tr>";
+        };
+        const auto startSettings = [&] {
+            startTable({"Mel", "MFCC", "Маска", "Галочки", "Верно", "По людям", "Средний отрыв", "Мин. отрыв"});
+        };
+        const auto settingRow = [&](const CatalogEntry& entry) {
+            row({std::to_string(entry.setting.mel), std::to_string(entry.setting.mfcc),
+                std::to_string(entry.setting.mask), maskLabel(entry.setting.mask),
+                std::to_string(entry.correct) + "/" + std::to_string(tested),
+                percent(entry.macro), number(entry.margin, 3, true), number(entry.minimum, 3, true)});
+        };
+        out << "<section><h2>Лучшие настройки</h2><p class=secondary>Сначала точность по людям, затем число верных WAV, средний и минимальный отрыв. "
+            << "Отрыв — сходство ожидаемого голоса минус сходство ближайшего соперника.</p>";
+        startSettings();
+        for (const auto& entry : report.top) settingRow(entry);
+        closeTable();
+        if (!report.controls.empty()) {
+            out << "<h3>Контрольные настройки</h3>";
+            startSettings();
+            for (const auto& entry : report.controls) settingRow(entry);
+            closeTable();
+        }
+        out << "</section>";
+
+        out << "<section><h2>Влияние признаков</h2><p class=secondary>Изменение точности по людям при включении одной галочки. "
+            << "Mel, MFCC и остальные галочки в паре одинаковы.</p>"
+            << "<svg role=img aria-label='Средний эффект признаков, процентные пункты' viewBox='0 0 660 320'>"
+            << "<line x1='395' x2='395' y1='7' y2='292' stroke='#9aadb8'/>";
+        double span = 0.1;
+        for (const auto& effect : report.effects)
+            if (effect.pairs) span = std::max(span, std::abs(100 * effect.macro / effect.pairs));
+        for (size_t i = 0; i < report.effects.size(); ++i) {
+            const auto& effect = report.effects[i];
+            if (!effect.pairs) continue;
+            const double value = 100 * effect.macro / effect.pairs;
+            const double end = 395 + 185 * value / span;
+            const auto y = 16 + 28 * i;
+            out << "<text x='5' y='" << y + 5 << "'>" << escapeHtml(maskLabel(1u << i))
+                << "</text><rect x='" << std::min<double>(395, end) << "' y='" << y - 7
+                << "' width='" << std::max(1.0, std::abs(end - 395)) << "' height='14' rx='2' fill='"
+                << (value >= 0 ? "#17658a" : "#b35628") << "'/><text x='" << end + (value >= 0 ? 8 : -8)
+                << "' y='" << y + 5 << "' text-anchor='" << (value >= 0 ? "start" : "end")
+                << "'>" << number(value, 2, true) << "</text>";
+        }
+        out << "<text x='395' y='312' text-anchor='middle'>Изменение, п. п.</text></svg>";
+        startTable({"Галочка", "Пар", "По людям, п. п.", "По WAV, п. п.", "Средний отрыв", "Мин. отрыв"});
+        for (size_t i = 0; i < report.effects.size(); ++i) {
+            const auto& e = report.effects[i];
+            if (e.pairs) row({maskLabel(1u << i), std::to_string(e.pairs), number(100 * e.macro / e.pairs, 2, true),
+                number(100 * e.micro / e.pairs, 2, true), number(e.margin / e.pairs, 3, true),
+                number(e.minimum / e.pairs, 3, true)});
+        }
+        closeTable();
+        out << "</section>";
+
+        const auto tint = [](double value, bool warm = false) {
+            const std::array<int, 3> dark = warm ? std::array<int, 3>{181, 82, 44} : std::array<int, 3>{25, 99, 138};
+            std::string rgb = "rgb(";
+            for (size_t i = 0; i < dark.size(); ++i) {
+                if (i) rgb += ',';
+                rgb += std::to_string(static_cast<int>(std::lround(249 + value * (dark[i] - 249))));
+            }
+            return rgb + ')';
+        };
+        out << "<section><h2>Лучшие пары Mel и MFCC</h2><p class=secondary>Клетка показывает максимальную точность по людям среди проверенных масок для пары. "
+            << "Более тёмный цвет соответствует большей точности. Наведи указатель на клетку, чтобы увидеть число.</p>"
+            << "<svg class=heat role=img aria-label='Тепловая карта Mel и MFCC' viewBox='0 0 395 397'>"
+            << "<text x='2' y='17'>Mel</text><text x='347' y='380'>MFCC</text>";
+        for (size_t mel = 0; mel < report.heat.size(); ++mel) {
+            for (size_t mfcc = 0; mfcc <= mel; ++mfcc) {
+                const auto value = report.heat[mel][mfcc];
+                if (value) out << "<rect x='" << 40 + mfcc * 10 << "' y='" << 28 + (29 - mel) * 10
+                    << "' width='9.5' height='9.5' fill='" << tint(*value)
+                    << "'><title>Mel " << mel + 1 << ", MFCC " << mfcc + 1 << ": "
+                    << percent(*value) << "</title></rect>";
+            }
+        }
+        for (const int label : {1, 5, 10, 15, 20, 25, 30}) {
+            out << "<text x='32' y='" << 36 + (30 - label) * 10 << "' text-anchor='end'>" << label
+                << "</text><text x='" << 44 + (label - 1) * 10 << "' y='349' text-anchor='middle'>" << label << "</text>";
+        }
+        out << "<text x='40' y='380'>0%</text><text x='316' y='380'>100%</text>";
+        for (int i = 0; i < 50; ++i)
+            out << "<rect x='" << 69 + i * 4.8 << "' y='367' width='5' height='14' fill='" << tint(i / 49.0) << "'/>";
+        out << "</svg></section>";
+
+        out << "<section><h2>Распределение точности</h2><p class=secondary>Сколько вариантов дали каждую долю правильно распознанных записей.</p>";
+        std::array<size_t, 21> bins{};
+        for (size_t i = 0; i < report.histogram.size(); ++i) bins[i * 20 / tested] += report.histogram[i];
+        const auto highest = *std::max_element(bins.begin(), bins.end());
+        out << "<svg role=img aria-label='Распределение точности' viewBox='0 0 650 190'>"
+            << "<line x1='33' x2='633' y1='143' y2='143' stroke='#9aadb8'/>";
+        for (size_t i = 0; i < bins.size(); ++i) {
+            const auto x = 33 + i * 28;
+            const double height = bins[i] ? std::max(1.0, 115.0 * bins[i] / highest) : 0;
+            out << "<rect x='" << x << "' y='" << 143 - height << "' width='23' height='" << height
+                << "' fill='#17658a'><title>" << i * 5;
+            if (i < 20) out << "–&lt;" << (i + 1) * 5;
+            out << "%: " << bins[i] << " настроек</title></rect>";
+            if (i % 4 == 0) out << "<text x='" << x + 11 << "' y='163' text-anchor='middle'>" << i * 5 << "%</text>";
+        }
+        out << "</svg><p>Среднее по всем вариантам: " << number(report.correctSum / report.rows, 2)
+            << " правильных WAV из " << tested << ".</p></section>";
+
+        std::array<std::string, CatalogReport::correlationSize> labels{"Mel", "MFCC"};
+        for (size_t i = 0; i < report.effects.size(); ++i) labels[2 + i] = maskLabel(1u << i);
+        const size_t firstMetric = labels.size() - 4;
+        labels[firstMetric] = "По людям";
+        labels[firstMetric + 1] = "По WAV";
+        labels[firstMetric + 2] = "Средний отрыв";
+        labels[firstMetric + 3] = "Мин. отрыв";
+        out << "<section><h2>Корреляции Пирсона</h2><p class=secondary>Связь настроек с результатом по сетке перебора. "
+            << "Оранжевый цвет показывает отрицательную связь, синий — положительную.</p>";
+        startTable({"Настройка", "По людям", "По WAV", "Средний отрыв", "Мин. отрыв"}, "corr");
+        for (size_t i = 0; i < firstMetric; ++i) {
+            out << "<tr><th>" << escapeHtml(labels[i]) << "</th>";
+            for (size_t j = firstMetric; j < labels.size(); ++j) {
+                const auto r = catalogCorrelation(report, i, j);
+                if (!r) out << "<td>—</td>";
+                else out << "<td data-tint style='--tone:" << tint(0.52 * std::abs(*r), *r < 0)
+                    << "'>" << number(*r, 3, true) << "</td>";
+            }
+            out << "</tr>";
+        }
+        closeTable();
+        out << "</section><section><h2>Результаты по говорящим</h2>";
+        startTable({"Говорящий", "Верно на лучшей настройке", "Проверено WAV"});
+        for (size_t i = 0; i < report.speakers.size(); ++i)
+            if (report.speakerTests[i]) row({report.speakers[i], std::to_string(report.bestHits[i]),
+                std::to_string(report.speakerTests[i])});
+        closeTable();
+        for (const auto& item : report.singletons)
+            out << "<p class=secondary>Один WAV, использован только как кандидат: " << escapeHtml(item) << ".</p>";
+        out << "</section><details><summary>Предсказания по каждому WAV</summary>";
+        startTable({"Файл", "Ожидаемый", "Победитель", "Отрыв", "Победитель при 30 Mel / 13 MFCC и всех галочках",
+            "Базовый отрыв"});
+        for (size_t i = 0; i < tested; ++i) {
+            const auto [winner, margin] = report.bestDetails[i];
+            const bool baseline = !report.baselineDetails.empty();
+            row({report.files[i], report.speakers[report.expected[i] - 1], report.speakers[winner - 1],
+                number(margin, 3, true), baseline ? report.speakers[report.baselineDetails[i].first - 1] : "—",
+                baseline ? number(report.baselineDetails[i].second, 3, true) : "—"});
+        }
+        closeTable();
+        out << "</details><details><summary>Лучший результат каждой маски</summary>";
+        startTable({"Маска", "Галочки", "Mel", "MFCC", "Верно", "Лучшая точность по людям", "Средняя точность по людям"});
+        std::vector<const CatalogMask*> ranked;
+        for (const auto& mask : report.masks)
+            if (mask.count) ranked.push_back(&mask);
+        std::stable_sort(ranked.begin(), ranked.end(),
+            [](const CatalogMask* a, const CatalogMask* b) { return a->best.rank() > b->best.rank(); });
+        for (const auto* mask : ranked) {
+            const auto& entry = mask->best;
+            row({std::to_string(entry.setting.mask), maskLabel(entry.setting.mask),
+                std::to_string(entry.setting.mel), std::to_string(entry.setting.mfcc),
+                std::to_string(entry.correct) + "/" + std::to_string(tested),
+                percent(entry.macro), percent(mask->macro / mask->count)});
+        }
+        closeTable();
+        out << R"html(</details><p class=secondary>Каждый проверяемый WAV исключён из нормировки и своего профиля. Победитель выбирается среди известных говорящих. Порог «Неизвестный» в переборе базы не применяется.</p></main>
+<script>
+document.querySelectorAll('table').forEach((table,i)=>{
+  const b=document.createElement('button');
+  b.type='button';
+  b.textContent='Скачать таблицу TSV';
+  table.parentNode.before(b);
+  b.onclick=()=>{
+    const text=Array.from(table.rows,r=>Array.from(r.cells,c=>'"'+c.textContent.replaceAll('"','""')+'"').join('\t')).join('\r\n');
+    const url=URL.createObjectURL(new Blob(['\ufeff',text],{type:'text/tab-separated-values;charset=utf-8'}));
+    const a=document.createElement('a');
+    a.href=url;
+    a.download='noiselab-table-'+(i+1)+'.tsv';
+    a.click();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+  };
+});
+</script></body></html>)html";
+        out.close();
+        return page;
+    }
+
 } // namespace sid
 
 
@@ -1855,11 +2376,13 @@ namespace sid {
 #include <windows.h>
 #include <commctrl.h>
 #include <shobjidl.h>
+#include <shellapi.h>
 
 #ifdef _MSC_VER
 #pragma comment(lib, "Ole32.lib")
 #pragma comment(lib, "Uuid.lib")
 #pragma comment(lib, "Comctl32.lib")
+#pragma comment(lib, "Shell32.lib")
 #endif
 
 #include <chrono>
@@ -1869,14 +2392,19 @@ namespace {
     enum : int {
         ID_ADD = 1001, ID_REMOVE, ID_NAME, ID_REFERENCE, ID_QUERY, ID_ANALYZE,
         ID_LIST, ID_MFCC, ID_COPY, ID_MEL, ID_IMPORT_FOLDER, ID_SWEEP, ID_STOP_SWEEP, ID_SUMMARY,
-        ID_CATALOG_SWEEP
+        ID_CATALOG_SWEEP, ID_CATALOG_SUMMARY
     };
     constexpr UINT_PTR ANALYSIS_TIMER = 1;
+
+    struct JobResult {
+        std::wstring text;
+        std::filesystem::path html;
+    };
 
     struct App {
         std::vector<sid::Recording> catalog;
         std::filesystem::path query;
-        std::future<std::wstring> pending;
+        std::future<JobResult> pending;
         sid::FeatureCache cache;
         std::shared_ptr<sid::SweepProgress> sweep;
         size_t sweepFileCount = 0;
@@ -2224,8 +2752,10 @@ namespace {
         if (!SetTimer(window, ANALYSIS_TIMER, 75, nullptr))
             throw std::runtime_error("Не удалось запустить анализ");
         try {
-            app.pending = std::async(std::launch::async, makeReport, app.completedRuns + 1,
-                app.catalog, app.query, std::move(options));
+            app.pending = std::async(std::launch::async, [run = app.completedRuns + 1,
+                catalog = app.catalog, query = app.query, options = std::move(options)]() mutable {
+                return JobResult{makeReport(run, std::move(catalog), query, std::move(options)), {}};
+            });
         }
         catch (...) {
             KillTimer(window, ANALYSIS_TIMER);
@@ -2264,8 +2794,8 @@ namespace {
                 const size_t saved = run(target, *progress);
                 std::wstring text = saved == sid::SWEEP_COUNT ? L"Полный перебор завершён" :
                     L"Перебор остановлен. Выберите тот же TSV, чтобы продолжить";
-                return text + L"\r\nСохранено вариантов: " + std::to_wstring(saved) +
-                    L" из " + std::to_wstring(sid::SWEEP_COUNT) + L"\r\n" + target.wstring() + L"\r\n";
+                return JobResult{text + L"\r\nСохранено вариантов: " + std::to_wstring(saved) +
+                    L" из " + std::to_wstring(sid::SWEEP_COUNT) + L"\r\n" + target.wstring() + L"\r\n", {}};
             });
         }
         catch (...) {
@@ -2303,15 +2833,27 @@ namespace {
             });
     }
 
-    void startSummary(HWND window) {
-        auto files = chooseFiles(window, L"Выберите один или несколько отчётов перебора",
-            true, {L"Таблицы TSV", L"*.tsv"});
+    void startSummary(HWND window, bool catalog) {
+        auto files = chooseFiles(window, catalog ? L"Выберите TSV от кнопки «Перебор базы…»" :
+            L"Выберите TSV от кнопки «Перебрать все…»", !catalog, {L"Таблицы TSV", L"*.tsv"});
         if (files.empty()) return;
         if (!SetTimer(window, ANALYSIS_TIMER, 75, nullptr))
             throw std::runtime_error("Не удалось запустить обработку TSV");
         try {
-            app.pending = std::async(std::launch::async, [files = std::move(files), fallback = expectedName()] {
-                return widen(sid::summarizeSweeps(files, fallback));
+            const auto fallback = catalog ? std::string{} : expectedName();
+            app.pending = std::async(std::launch::async, [files = std::move(files), catalog, fallback] {
+                if (!catalog) return JobResult{widen(sid::summarizeSweeps(files, fallback)), {}};
+                const auto& input = files.front();
+                const auto report = sid::readCatalogReport(input);
+                auto text = widen(sid::summarizeCatalog(input, report));
+                try {
+                    auto html = sid::saveCatalogHtml(input, report);
+                    return JobResult{L"HTML-отчёт: " + html.wstring() + L"\r\n\r\n" + text, std::move(html)};
+                }
+                catch (const std::exception&) {
+                    return JobResult{L"Не удалось сохранить HTML рядом с TSV. "
+                        L"Проверьте доступ на запись в эту папку.\r\n\r\n" + text, {}};
+                }
             });
         }
         catch (...) {
@@ -2351,7 +2893,12 @@ namespace {
         app.sweep.reset();
         setRunning(false);
         try {
-            std::wstring text = app.pending.get();
+            auto [text, html] = app.pending.get();
+            if (!html.empty()) {
+                const auto opened = reinterpret_cast<INT_PTR>(
+                    ShellExecuteW(window, L"open", html.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+                if (opened <= 32) text.insert(0, L"Откройте сохранённый HTML вручную.\r\n");
+            }
             if (app.completedRuns) text.insert(0, L"\r\n────────────────────────────────\r\n\r\n");
             const int end = GetWindowTextLengthW(app.report);
             SendMessageW(app.report, EM_SETSEL, end, end);
@@ -2452,9 +2999,10 @@ namespace {
         button(L"Перебрать все…", 240, 402, 111, ID_SWEEP);
         app.stopSweep = button(L"Остановить", 357, 402, 90, ID_STOP_SWEEP);
         EnableWindow(app.stopSweep, FALSE);
-        button(L"Сводка TSV…", 453, 402, 105, ID_SUMMARY);
-        button(L"Перебор базы…", 564, 402, 126, ID_CATALOG_SWEEP);
-        app.status = label(L"Готово", 701, 407, 190);
+        button(L"Сводка по WAV…", 453, 402, 120, ID_SUMMARY);
+        button(L"Перебор базы…", 579, 402, 126, ID_CATALOG_SWEEP);
+        button(L"Сводка по базе…", 711, 402, 150, ID_CATALOG_SUMMARY);
+        app.status = label(L"Готово", 691, 369, 200);
         app.report = control(L"EDIT", L"", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE |
             ES_READONLY | ES_AUTOVSCROLL, 16, 437, 875, 180, 0, WS_EX_CLIENTEDGE);
         SendMessageW(app.report, EM_SETLIMITTEXT, 0, 0);
@@ -2522,7 +3070,8 @@ namespace {
                 case ID_ANALYZE: startAnalysis(window); break;
                 case ID_SWEEP: startSweep(window); break;
                 case ID_CATALOG_SWEEP: startCatalogSweep(window); break;
-                case ID_SUMMARY: startSummary(window); break;
+                case ID_SUMMARY: startSummary(window, false); break;
+                case ID_CATALOG_SUMMARY: startSummary(window, true); break;
                 case ID_COPY:
                     if (app.completedRuns) {
                         DWORD first = 0, last = 0;
